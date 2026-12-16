@@ -186,12 +186,13 @@ UC_TOOL_NAMES = [
 
 ]
 
-uc_toolkit = UCFunctionToolkit(
-    function_names=UC_TOOL_NAMES
-)
-
 uc_function_client = (
     get_uc_function_client()
+)
+
+uc_toolkit = UCFunctionToolkit(
+    function_names=UC_TOOL_NAMES,
+    client=uc_function_client
 )
 
 for tool_spec in uc_toolkit.tools:

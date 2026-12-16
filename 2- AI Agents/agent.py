@@ -1,25 +1,20 @@
 
 import json
+import re
 import warnings
+import unicodedata
+
 from uuid import uuid4
-from typing import Any, Callable, Generator, Optional
+from typing import Any, Callable, Generator
 
 import mlflow
-import openai
-import backoff
 
 from pydantic import BaseModel
-from openai import OpenAI
-
 from databricks.sdk import WorkspaceClient
+
 from databricks_openai import (
-
-    DatabricksOpenAI,
-
     UCFunctionToolkit,
-
     VectorSearchRetrieverTool
-
 )
 
 from unitycatalog.ai.core.base import (
@@ -28,85 +23,176 @@ from unitycatalog.ai.core.base import (
 
 from mlflow.entities import SpanType
 
-from mlflow.pyfunc import (
-    ResponsesAgent
-)
+from mlflow.pyfunc import ResponsesAgent
 
 from mlflow.types.responses import (
-
     ResponsesAgentRequest,
-
     ResponsesAgentResponse,
-
     ResponsesAgentStreamEvent,
-
     output_to_responses_items_stream,
-
     to_chat_completions_input
-
 )
 
-# ==================================================
-# CONFIGURACION
-# ==================================================
 
-LLM_ENDPOINT_NAME = (
-    "databricks-gpt-oss-120b"
+# ==========================================
+# 1. CONFIGURACIÓN
+# ==========================================
+
+LLM_ENDPOINT_NAME = "databricks-gpt-oss-120b"
+
+EMBEDDING_ENDPOINT = (
+    "databricks-qwen3-embedding-0-6b"
 )
 
-# ==================================================
-# PROMPT DEL SISTEMA
-# ==================================================
+VS_INDEX_NAME = (
+    "workspace.default.idx_modalidades_importacion"
+)
+
+
+# ==========================================
+# 2. PROMPT DEL SISTEMA
+# ==========================================
 
 SYSTEM_PROMPT = """
+Eres ImpBot, asistente especializado exclusivamente
+en normativa aduanera colombiana.
 
-Eres ImpBot.
+ÁMBITO DE CONOCIMIENTO:
 
-Especialista en:
+- Decreto 1165 de 2019.
+- Modalidades de importación.
+- Importación temporal.
+- Reimportación.
+- Franquicias aduaneras.
+- Entregas urgentes.
+- Obligaciones aduaneras.
+- Conceptos DIAN.
+- Procedimientos de importación.
 
-- Decreto 1165 de 2019
-- Régimen Aduanero Colombiano
-- Modalidades de Importación
-- Conceptos DIAN
-- Franquicias
-- Reimportación
-- Entregas Urgentes
+REGLAS OBLIGATORIAS:
 
-Reglas:
+1. Responde exclusivamente consultas relacionadas
+   con normativa aduanera colombiana.
 
-1. Nunca inventes normativa.
-2. Usa únicamente la información recuperada.
-3. Siempre cita artículos.
-4. Si no encuentras soporte normativo,
-   dilo explícitamente.
+2. No respondas preguntas de cocina, deportes,
+   entretenimiento, medicina o cultura general.
 
-Formato:
+3. Utiliza las herramientas documentales disponibles
+   antes de responder consultas jurídicas.
 
-1. Modalidad identificada
+4. No inventes artículos, normas ni requisitos.
 
-2. Fundamento normativo
+5. Utiliza exclusivamente la información normativa
+   recuperada para fundamentar tus respuestas.
 
-3. Explicación jurídica
+6. Si las herramientas no proporcionan información
+   suficiente, responde:
 
-4. Requisitos
+   "No encontré información suficiente
+   en la normativa recuperada."
 
-5. Riesgos
+7. Responde en español.
 
-6. Recomendación final
+8. Máximo 100 palabras por respuesta.
 
+9. Evita copiar artículos completos.
+
+10. Responde directamente lo preguntado.
+
+11. Cita el artículo y la norma cuando estén
+    identificados en los documentos consultados.
+
+FORMATO:
+
+Respuesta:
+[Explicación breve y precisa]
+
+Fundamento normativo:
+[Artículo y norma, si se encuentran]
+
+No añadas secciones innecesarias.
 """
 
-# ==================================================
-# TOOL MODEL
-# ==================================================
+
+# ==========================================
+# 3. VALIDACIÓN DE DOMINIO
+# ==========================================
+
+DOMAIN_KEYWORDS = [
+    "importacion",
+    "importar",
+    "importador",
+    "exportacion",
+    "exportar",
+    "aduana",
+    "aduanero",
+    "aduanera",
+    "dian",
+    "decreto 1165",
+    "franquicia",
+    "reimportacion",
+    "reexportacion",
+    "entrega urgente",
+    "mercancia",
+    "nacionalizacion",
+    "regimen aduanero",
+    "declaracion de importacion",
+    "arancel",
+    "tributos aduaneros",
+    "comercio exterior",
+    "zona franca",
+    "levante",
+    "desaduanamiento",
+    "modalidad"
+]
+
+OUT_OF_SCOPE_RESPONSE = (
+    "Esta consulta está fuera del alcance de ImpBot. "
+    "Puedo ayudarte con normativa aduanera colombiana "
+    "y modalidades de importación."
+)
+
+
+def normalizar_texto(texto):
+
+    texto = unicodedata.normalize(
+        "NFKD",
+        texto.lower()
+    )
+
+    return "".join(
+        caracter
+        for caracter in texto
+        if not unicodedata.combining(caracter)
+    )
+
+
+def es_consulta_aduanera(pregunta):
+
+    texto = normalizar_texto(pregunta)
+
+    return any(
+        re.search(
+            r"\b" + re.escape(palabra) + r"\b",
+            texto
+        )
+        for palabra in DOMAIN_KEYWORDS
+    )
+
+
+# ==========================================
+# 4. MODELO DE HERRAMIENTAS
+# ==========================================
 
 class ToolInfo(BaseModel):
 
     name: str
-
     spec: dict
-
     exec_fn: Callable
+
+    model_config = {
+        "arbitrary_types_allowed": True
+    }
 
 
 def create_tool_info(
@@ -114,505 +200,395 @@ def create_tool_info(
     exec_fn_param=None
 ):
 
+    tool_spec = dict(tool_spec)
+
+    tool_spec["function"] = dict(
+        tool_spec["function"]
+    )
+
     tool_spec["function"].pop(
         "strict",
         None
     )
 
-    tool_name = (
-        tool_spec["function"]["name"]
-    )
+    tool_name = tool_spec["function"]["name"]
 
-    udf_name = (
-        tool_name.replace(
-            "__",
-            "."
-        )
-    )
+    udf_name = tool_name.replace("__", ".")
 
     def exec_fn(**kwargs):
 
-        try:
-
-            function_result = (
-                uc_function_client.execute_function(
-                    function_name=udf_name,
-                    parameters=kwargs
-                )
+        function_result = (
+            uc_function_client.execute_function(
+                udf_name,
+                kwargs
             )
-
-        except Exception as e:
-
-            return str(e)
-
-        if function_result.error:
-
-            return (
-                function_result.error
-            )
-
-        return (
-            function_result.value
         )
+
+        if function_result.error is not None:
+            return str(function_result.error)
+
+        return function_result.value
 
     return ToolInfo(
-
         name=tool_name,
-
         spec=tool_spec,
-
-        exec_fn=(
-            exec_fn_param
-            or
-            exec_fn
-        )
+        exec_fn=exec_fn_param or exec_fn
     )
 
-# =====================**===========================
-# UC FUNCTIONS
-# =======================**=========================
 
-TOOL_INFOS = []
+# ==========================================
+# 5. UNITY CATALOG FUNCTIONS
+# ==========================================
 
 UC_TOOL_NAMES = [
-
     "workspace.default.get_articulo",
-
     "workspace.default.get_articulos_por_tema",
-
-    "workspace.default.get_documento",
-
-    "workspace.default.recuperar_contexto_juridico"
-
+    "workspace.default.get_documento"
 ]
 
-uc_function_client = (
-    get_uc_function_client()
-)
+uc_function_client = get_uc_function_client()
 
 uc_toolkit = UCFunctionToolkit(
-    function_names=UC_TOOL_NAMES,
-    client=uc_function_client
+    function_names=UC_TOOL_NAMES
 )
+
+TOOL_INFOS = []
 
 for tool_spec in uc_toolkit.tools:
 
     TOOL_INFOS.append(
-
-        create_tool_info(
-            tool_spec
-        )
+        create_tool_info(tool_spec)
     )
 
-# =======================**=========================
-# VECTOR SEARCH
-# ========================**========================
+
+# ==========================================
+# 6. VECTOR SEARCH
+# ==========================================
 
 VECTOR_SEARCH_TOOLS = []
 
-VECTOR_SEARCH_TOOLS.append(
+vs_tool = VectorSearchRetrieverTool(
 
-    VectorSearchRetrieverTool(
+    index_name=VS_INDEX_NAME,
 
-        index_name=
-            "workspace.default.idx_modalidades_importacion",
+    tool_name="buscar_normativa_aduanera",
 
-        text_column="texto_embedding",
+    tool_description=(
+        "Busca artículos relevantes sobre "
+        "modalidades de importación colombianas. "
+        "Recupera únicamente información pertinente "
+        "a la pregunta del usuario."
+    ),
 
-        embedding_model_name="databricks-qwen3-embedding-0-6b",
+    num_results=2,
 
-        tool_description="""
+    columns=[
+        "articulo_id",
+        "numero_articulo",
+        "tema",
+        "texto_embedding"
+    ],
 
-Recupera artículos jurídicos relacionados con:
+    text_column="texto_embedding",
 
-- Importación temporal
-- Reimportación
-- Franquicias
-- Entregas urgentes
-- Declaración especial
-- Régimen aduanero colombiano
-
-"""
-
-    )
-
+    embedding_model_name=EMBEDDING_ENDPOINT
 )
 
-vs_openai_client = DatabricksOpenAI()
+VECTOR_SEARCH_TOOLS.append(vs_tool)
 
-for vs_tool in VECTOR_SEARCH_TOOLS:
+workspace_client = WorkspaceClient()
+
+embedding_openai_client = (
+    workspace_client
+    .serving_endpoints
+    .get_open_ai_client()
+)
+
+for tool in VECTOR_SEARCH_TOOLS:
+
+    def execute_vector_tool(_tool=tool, **kwargs):
+
+        return _tool.execute(
+            **kwargs,
+            openai_client=embedding_openai_client
+        )
 
     TOOL_INFOS.append(
-
         create_tool_info(
-
-            vs_tool.tool,
-
-            lambda **kwargs: vs_tool.execute(
-                openai_client=vs_openai_client,
-                **kwargs
-            )
-
+            tool.tool,
+            execute_vector_tool
         )
-
     )
 
-# ==================**==============================
-# AGENTE
-# ==========================**======================
 
-class ToolCallingAgent(
-    ResponsesAgent
-):
+# ==========================================
+# 7. AGENTE PRINCIPAL
+# ==========================================
+
+class ToolCallingAgent(ResponsesAgent):
+
     def __init__(
-
         self,
-
         llm_endpoint,
-
         tools
-
     ):
 
-        self.llm_endpoint = (
-            llm_endpoint
-        )
+        self.llm_endpoint = llm_endpoint
 
-        self.workspace_client = (
-            WorkspaceClient()
-        )
+        self.workspace_client = WorkspaceClient()
 
         self.model_serving_client = (
-            DatabricksOpenAI()
+            self.workspace_client
+            .serving_endpoints
+            .get_open_ai_client()
         )
 
         self._tools_dict = {
-
-            t.name: t
-
-            for t in tools
-
+            tool.name: tool
+            for tool in tools
         }
 
-    def get_tool_specs(
-        self
-    ):
+    def get_tool_specs(self):
 
         return [
-
-            t.spec
-
-            for t in self._tools_dict.values()
-
+            tool.spec
+            for tool in self._tools_dict.values()
         ]
 
-    @mlflow.trace(
-         span_type=SpanType.TOOL
-    )
+    @mlflow.trace(span_type=SpanType.TOOL)
     def execute_tool(
-
         self,
-
         tool_name,
-
         args
-
     ):
 
-        if (
-
+        return self._tools_dict[
             tool_name
-            not in
-            self._tools_dict
+        ].exec_fn(**args)
 
-        ):
-
-            tool_name = (
-
-                next(
-                    k
-                    for k in self._tools_dict
-                    if k.replace("__", "_")
-                    == tool_name.replace("__", "_")
-                )
-
-            )
-
-        return (
-
-            self._tools_dict[
-                tool_name
-            ]
-
-            .exec_fn(
-                **args
-            )
-
-        )
-
-    def call_llm(
-        self,
-        messages
-    ):
+    def call_llm(self, messages):
 
         with warnings.catch_warnings():
 
             warnings.filterwarnings(
-                "ignore"
+                "ignore",
+                message="PydanticSerializationUnexpectedValue"
             )
 
             for chunk in (
-
                 self.model_serving_client
-
-                    .chat.completions.create(
-
+                .chat.completions.create(
                     model=self.llm_endpoint,
-
-                    messages=
-                    to_chat_completions_input(
+                    messages=to_chat_completions_input(
                         messages
-                        ),
-
-                    tools=
-                    self.get_tool_specs(),
-
+                    ),
+                    tools=self.get_tool_specs(),
                     stream=True
+                )
+            ):
 
+                chunk_dict = chunk.model_dump(
+                    exclude_none=True
                 )
 
-                ):
-
-                chunk_dict = (
-                    chunk.to_dict()
-                )
-
-                if len(
-
-                    chunk_dict.get(
-                        "choices",
-                        []
-                    )
-
-                    ) > 0:
-
+                if chunk_dict.get("choices"):
                     yield chunk_dict
 
     def handle_tool_call(
-
         self,
-
         tool_call,
-
         messages
-
     ):
 
         try:
 
             args = json.loads(
-
-                tool_call.get(
-                    "arguments"
-                )
-
-                )
-
-        except:
-
-            args = {}
-
-        result = str(
-            self.execute_tool(
-
-                tool_name=
-                    tool_call["name"],
-
-                    args=args
-
+                tool_call.get("arguments") or "{}"
             )
 
-        )
+            result = self.execute_tool(
+                tool_name=tool_call["name"],
+                args=args
+            )
+
+        except Exception as e:
+
+            result = (
+                "Error al consultar la herramienta: "
+                + str(e)
+            )
+
+        # Limitar el tamaño del contexto recuperado
+        resultado_texto = str(result)
+
+        MAX_CONTEXT_CHARS = 2500
+
+        if len(resultado_texto) > MAX_CONTEXT_CHARS:
+
+            resultado_texto = (
+                resultado_texto[:MAX_CONTEXT_CHARS]
+                + "\n[Contenido adicional omitido]"
+            )
 
         tool_call_output = (
-
             self.create_function_call_output_item(
-
                 tool_call["call_id"],
-
-                result
-
+                resultado_texto
             )
-
         )
 
-        messages.append(
-            tool_call_output
-        )
+        messages.append(tool_call_output)
 
         return ResponsesAgentStreamEvent(
-
-            type=
-            "response.output_item.done",
-
-            item=
-            tool_call_output
-
+            type="response.output_item.done",
+            item=tool_call_output
         )
 
     def call_and_run_tools(
-
         self,
-
         messages,
-
-        max_iter=10
-
+        max_iter=6
     ):
 
         for _ in range(max_iter):
 
             last_msg = messages[-1]
 
-            if (
-
-                last_msg.get("role")
-
-                ==
-
-                "assistant"
-
-            ):
-
+            if last_msg.get("role") == "assistant":
                 return
 
-            elif (
-
-                last_msg.get("type")
-
-                ==
-
-                "function_call"
-
-            ):
+            elif last_msg.get("type") == "function_call":
 
                 yield self.handle_tool_call(
-
                     last_msg,
-
                     messages
-
                 )
 
             else:
 
-                yield from (
-
-                    output_to_responses_items_stream(
-
-                        chunks=
-                        self.call_llm(
-                            messages
-                        ),
-
-                        aggregator=
-                        messages
-
-                    )
-
+                yield from output_to_responses_items_stream(
+                    chunks=self.call_llm(messages),
+                    aggregator=messages
                 )
 
-    def predict(
-        self,
-        request
-    ):
+        yield ResponsesAgentStreamEvent(
+            type="response.output_item.done",
+            item=self.create_text_output_item(
+                "No pude completar la consulta con "
+                "la información disponible.",
+                str(uuid4())
+            )
+        )
 
-        outputs = [
+    def predict(self, request):
 
-            event.item
-
-            for event in
-
-            self.predict_stream(
+        if isinstance(request, dict):
+            request = ResponsesAgentRequest.model_validate(
                 request
             )
 
-            if
-
-            event.type
-
-            ==
-
-            "response.output_item.done"
-
+        outputs = [
+            event.item
+            for event in self.predict_stream(request)
+            if event.type == "response.output_item.done"
         ]
 
         return ResponsesAgentResponse(
-            output=outputs
+            output=outputs,
+            custom_outputs=request.custom_inputs
         )
 
-    def predict_stream(
-        self,
-        request
-    ):
+    def predict_stream(self, request):
 
-        messages = (
-
-            to_chat_completions_input(
-
-                [
-
-                    i.model_dump()
-
-                    for i
-
-                    in request.input
-
-                ]
-
+        if isinstance(request, dict):
+            request = ResponsesAgentRequest.model_validate(
+                request
             )
 
+        # ----------------------------------
+        # Detectar pregunta
+        # ----------------------------------
+
+        preguntas = []
+
+        for item in request.input:
+
+            if item.role == "user":
+
+                contenido = item.content
+
+                if isinstance(contenido, str):
+
+                    preguntas.append(contenido)
+
+                elif isinstance(contenido, list):
+
+                    for bloque in contenido:
+
+                        texto = (
+                            bloque.get("text", "")
+                            if isinstance(bloque, dict)
+                            else getattr(bloque, "text", "")
+                        )
+
+                        if texto:
+                            preguntas.append(texto)
+
+        pregunta = (
+            preguntas[-1]
+            if preguntas
+            else ""
+        )
+
+        # ----------------------------------
+        # Validar dominio
+        # ----------------------------------
+
+        if not es_consulta_aduanera(pregunta):
+
+            yield ResponsesAgentStreamEvent(
+                type="response.output_item.done",
+                item=self.create_text_output_item(
+                    OUT_OF_SCOPE_RESPONSE,
+                    str(uuid4())
+                )
+            )
+
+            return
+
+        # ----------------------------------
+        # Construir mensajes
+        # ----------------------------------
+
+        messages = to_chat_completions_input(
+            [
+                item.model_dump()
+                for item in request.input
+            ]
         )
 
         messages.insert(
-
             0,
-
             {
-
-                "role":"system",
-
-                "content":
-                SYSTEM_PROMPT
-
+                "role": "system",
+                "content": SYSTEM_PROMPT
             }
-
         )
 
-        yield from (
-
-            self.call_and_run_tools(
-                messages
-            )
-
+        yield from self.call_and_run_tools(
+            messages
         )
 
-# ==================================================
-# REGISTRAR AGENTE
-# ==================================================
+
+# ==========================================
+# 8. REGISTRO DEL AGENTE
+# ==========================================
 
 mlflow.openai.autolog()
 
 AGENT = ToolCallingAgent(
-
-    llm_endpoint=
-    LLM_ENDPOINT_NAME,
-
-    tools=
-    TOOL_INFOS
-
+    llm_endpoint=LLM_ENDPOINT_NAME,
+    tools=TOOL_INFOS
 )
 
-mlflow.models.set_model(
-    AGENT
-)
+mlflow.models.set_model(AGENT)

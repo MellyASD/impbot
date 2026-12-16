@@ -102,6 +102,41 @@ REGLAS OBLIGATORIAS:
 11. Cita el artículo y la norma cuando estén
     identificados en los documentos consultados.
 
+COMPARACIONES:
+
+Cuando el usuario solicite comparar modalidades:
+
+Cuando el usuario solicite comparar modalidades:
+1. Realiza una búsqueda documental independiente por cada modalidad mencionada.
+2. Identifica las dos modalidades.
+3. Explica máximo tres diferencias relevantes (permanencia, pago de tributos, disposición de la mercancía).
+4. Cita únicamente normativa recuperada.
+5. Responde en máximo 100 palabras.
+REGLAS DE UTILIZACIÓN DE HERRAMIENTAS:
+
+1. Consulta las herramientas documentales para
+   responder preguntas de normativa aduanera.
+
+2. Si una herramienta devuelve información relevante,
+   utilízala para generar una respuesta final.
+
+3. No solicites repetidamente la misma herramienta
+   con los mismos parámetros.
+
+4. No muestres resultados JSON al usuario.
+
+5. No copies documentos completos.
+
+6. Resume únicamente la información que responde
+   directamente la pregunta.
+
+7. Máximo 80 palabras.
+
+8. Si una herramienta devuelve un error,
+   no lo presentes como información jurídica.
+
+9. Si no existe fundamento suficiente,
+   indica que no encontraste soporte normativo.
 FORMATO:
 
 Respuesta:
@@ -274,13 +309,13 @@ vs_tool = VectorSearchRetrieverTool(
     tool_name="buscar_normativa_aduanera",
 
     tool_description=(
-        "Busca artículos relevantes sobre "
-        "modalidades de importación colombianas. "
-        "Recupera únicamente información pertinente "
-        "a la pregunta del usuario."
+        "Busca artículos relevantes sobre modalidades de importación "
+        "colombianas en el Decreto 1165 de 2019. Para comparaciones, "
+        "consulta cada modalidad por separado."
+        "da respuesta al usuario"
     ),
 
-    num_results=2,
+    num_results=6,
 
     columns=[
         "articulo_id",
@@ -450,32 +485,95 @@ class ToolCallingAgent(ResponsesAgent):
         max_iter=6
     ):
 
-        for _ in range(max_iter):
+        for intento in range(max_iter):
 
-            last_msg = messages[-1]
+            response = (
+                self.model_serving_client
+                .chat.completions.create(
+                    model=self.llm_endpoint,
+                    messages=messages,
+                    tools=self.get_tool_specs(),
+                    stream=False
+                )
+            )
 
-            if last_msg.get("role") == "assistant":
+            assistant_message = (
+                response.choices[0].message
+            )
+
+            tool_calls = (
+                assistant_message.tool_calls or []
+            )
+
+            # Si no hay herramientas pendientes,
+            # devolver la respuesta final.
+            if not tool_calls:
+
+                texto = assistant_message.content or ""
+
+                if not texto.strip():
+                    texto = (
+                        "No encontré información suficiente "
+                        "en la normativa recuperada."
+                    )
+
+                yield ResponsesAgentStreamEvent(
+                    type="response.output_item.done",
+                    item=self.create_text_output_item(
+                        texto,
+                        str(uuid4())
+                    )
+                )
+
                 return
 
-            elif last_msg.get("type") == "function_call":
-
-                yield self.handle_tool_call(
-                    last_msg,
-                    messages
+            # Guardar la solicitud de herramientas.
+            messages.append(
+                assistant_message.model_dump(
+                    exclude_none=True
                 )
+            )
 
-            else:
+            # Ejecutar cada herramienta solicitada.
+            for tool_call in tool_calls:
 
-                yield from output_to_responses_items_stream(
-                    chunks=self.call_llm(messages),
-                    aggregator=messages
-                )
+                tool_name = tool_call.function.name
 
+                try:
+
+                    args = json.loads(
+                        tool_call.function.arguments or "{}"
+                    )
+
+                    result = self.execute_tool(
+                        tool_name=tool_name,
+                        args=args
+                    )
+
+                    resultado_texto = str(result)
+
+                except Exception as e:
+
+                    resultado_texto = (
+                        "ERROR_HERRAMIENTA: "
+                        + str(e)
+                    )
+
+                # Controlar el tamaño del contexto.
+                resultado_texto = resultado_texto[:4000]
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": resultado_texto
+                })
+
+        # Se alcanzó el máximo de iteraciones.
         yield ResponsesAgentStreamEvent(
             type="response.output_item.done",
             item=self.create_text_output_item(
-                "No pude completar la consulta con "
-                "la información disponible.",
+                "No pude completar la consulta. "
+                "La recuperación normativa requiere revisión.",
                 str(uuid4())
             )
         )
